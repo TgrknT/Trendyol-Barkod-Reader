@@ -49,6 +49,15 @@ document.addEventListener('DOMContentLoaded', () => {
     updateSoundUI();
     checkApiStatus();
 
+    // Kamera otomatik başlatma durumunu kontrol et
+    if (localStorage.getItem('scanner_enabled') === 'true') {
+        setTimeout(() => {
+            if (!isScanning) {
+                startScanning();
+            }
+        }, 500);
+    }
+
     // 3. Olay Dinleyicileri (Event Listeners)
     
     // Tema değiştirme
@@ -115,10 +124,26 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
-    // 4. Sesli Uyarı Üretici (Web Audio API)
+    // 4. Sesli Uyarı Üretici (Web Audio API & Özel Ses Dosyası)
+    const successAudio = new Audio('tone.mp3');
+
     window.playBeep = function(isSuccess) {
         if (!soundEnabled) return;
 
+        if (isSuccess) {
+            // Başarılı tarama sesi: Özel tone.mp3 dosyasını çalmayı dene
+            successAudio.currentTime = 0;
+            successAudio.play().catch(err => {
+                console.warn('tone.mp3 oynatılamadı, varsayılan bip sesi çalınıyor:', err);
+                playSynthesizedBeep(true);
+            });
+        } else {
+            // Başarısız/Hata sesi
+            playSynthesizedBeep(false);
+        }
+    };
+
+    function playSynthesizedBeep(isSuccess) {
         try {
             const AudioContext = window.AudioContext || window.webkitAudioContext;
             if (!AudioContext) return;
@@ -150,7 +175,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) {
             console.error('Ses sentezi yapılamadı:', e);
         }
-    };
+    }
 
     // 5. Ekran Yönetim Fonksiyonları (SPA)
     function showScreen(screenName) {
@@ -174,9 +199,16 @@ document.addEventListener('DOMContentLoaded', () => {
         if (elements.debugContainer) elements.debugContainer.classList.add('d-none');
         showScreen('scan');
         
-        // Eğer kamera açıksa taramaya devam et, kapalıysa kapalı kalsın
-        if (isScanning) {
-            startScanning();
+        // Eğer kamera ayarı açıksa otomatik olarak yeniden başlat
+        if (localStorage.getItem('scanner_enabled') === 'true') {
+            const stopPromise = (scanner) ? stopScanning() : Promise.resolve();
+            stopPromise.then(() => {
+                setTimeout(() => {
+                    if (!isScanning) {
+                        startScanning();
+                    }
+                }, 300);
+            });
         }
     }
 
@@ -237,13 +269,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // 8. Barkod Tarayıcı Başlatma / Durdurma (html5-qrcode)
     function toggleCamera() {
         if (isScanning) {
-            stopScanning();
+            stopScanning(true);
         } else {
+            localStorage.setItem('scanner_enabled', 'true');
             startScanning();
         }
     }
 
     function startScanning() {
+        if (isScanning || scanner) {
+            console.log("Scanner is already running or initializing.");
+            return;
+        }
         const isSecure = window.isSecureContext || window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
         
         if (!isSecure) {
@@ -301,10 +338,13 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    function stopScanning() {
+    function stopScanning(explicit = false) {
+        if (explicit) {
+            localStorage.setItem('scanner_enabled', 'false');
+        }
         if (scanner) {
             const stopPromise = scanner.isScanning ? scanner.stop() : Promise.resolve();
-            stopPromise.then(() => {
+            return stopPromise.then(() => {
                 scanner = null;
                 isScanning = false;
                 elements.scannerContainer.classList.add('d-none');
@@ -313,8 +353,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (elements.cameraToggleBtn) elements.cameraToggleBtn.className = "btn btn-secondary py-2.5 fw-bold d-flex align-items-center justify-content-center gap-2";
             }).catch(err => {
                 console.error("Kamera durdurulamadı:", err);
+                scanner = null;
+                isScanning = false;
             });
         }
+        return Promise.resolve();
     }
 
     // 9. API'den Barkod Sorgulama (AJAX)
@@ -487,6 +530,28 @@ document.addEventListener('DOMContentLoaded', () => {
             toast.show();
         }
     }
+
+    // 12. Ekran Kilitleme / Uygulama Arka Plana Geçiş Takibi (Visibility Change)
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+            // Arka plana geçildiğinde kamera akışını durdur (kilit ekranında akışın kopmasını önler)
+            if (isScanning) {
+                stopScanning();
+            }
+        } else if (document.visibilityState === 'visible') {
+            // Ön plana gelindiğinde, tarama ekranındaysak ve kamera ayarı açıksa yeniden başlat
+            if (localStorage.getItem('scanner_enabled') === 'true' && !elements.scanScreen.classList.contains('d-none')) {
+                const stopPromise = (scanner) ? stopScanning() : Promise.resolve();
+                stopPromise.then(() => {
+                    setTimeout(() => {
+                        if (!isScanning) {
+                            startScanning();
+                        }
+                    }, 300);
+                });
+            }
+        }
+    });
 
     // Service Worker Kaydı
     if ('serviceWorker' in navigator) {

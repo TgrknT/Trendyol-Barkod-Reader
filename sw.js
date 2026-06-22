@@ -35,7 +35,16 @@ self.addEventListener('activate', (event) => {
 // Fetch Event - Ağı öncelikli kıl ve hata durumunda önbelleğe düş (Network-first fallback to Cache)
 self.addEventListener('fetch', (event) => {
   event.respondWith(
-    fetch(event.request).catch(() => {
+    fetch(event.request).then((response) => {
+      // tone.mp3 dosyası başarıyla yüklendiğinde dinamik olarak önbelleğe kaydet
+      if (event.request.url.includes('tone.mp3') && response.status === 200) {
+        const responseClone = response.clone();
+        caches.open(CACHE_NAME).then((cache) => {
+          cache.put(event.request, responseClone);
+        });
+      }
+      return response;
+    }).catch(() => {
       return caches.match(event.request);
     })
   );
