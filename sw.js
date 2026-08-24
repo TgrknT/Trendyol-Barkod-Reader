@@ -1,9 +1,10 @@
-const CACHE_NAME = 'trendyol-barcode-cache-v1';
+const CACHE_NAME = 'trendyol-barcode-cache-v2';
 const ASSETS_TO_CACHE = [
-  'index.php',
-  'detail.php',
-  'config.php',
   'assets/css/style.css',
+  'assets/css/bootstrap.min.css',
+  'assets/css/bootstrap-icons.min.css',
+  'assets/js/bootstrap.bundle.min.js',
+  'assets/js/html5-qrcode.min.js',
   'assets/js/app.js',
   'manifest.json'
 ];

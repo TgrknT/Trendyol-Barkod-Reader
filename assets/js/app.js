@@ -240,6 +240,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function updateCsrfToken(newToken) {
+        if (!newToken) return;
+        const meta = document.querySelector('meta[name="csrf-token"]');
+        if (meta) {
+            meta.setAttribute('content', newToken);
+        }
+    }
+
     // 7. API Bağlantı & Mod Durumu
     function checkApiStatus() {
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
@@ -249,6 +257,7 @@ document.addEventListener('DOMContentLoaded', () => {
         })
         .then(res => res.json())
         .then(res => {
+            if (res.csrf_token) updateCsrfToken(res.csrf_token);
             if (res.status === 'success') {
                 if (elements.apiStatusText) elements.apiStatusText.innerText = res.message;
                 if (elements.apiStatusIndicator) elements.apiStatusIndicator.className = 'status-indicator bg-success';
@@ -361,7 +370,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 9. API'den Barkod Sorgulama (AJAX)
-    function searchBarcode(barcode) {
+    function searchBarcode(barcode, isRetry = false) {
         showScreen('loading');
         
         // Önceki debug bilgisini gizle
@@ -375,6 +384,17 @@ document.addEventListener('DOMContentLoaded', () => {
         .then(res => res.json())
         .then(res => {
             console.log('Trendyol API Sorgu Sonucu:', res);
+            if (res.csrf_token) {
+                updateCsrfToken(res.csrf_token);
+            }
+
+            // CSRF hatası geldiyse ve henüz otomatik tekrar denenmediyse 1 kez yenilenen token ile tekrar dene
+            if (res.code === 'CSRF_ERROR' && !isRetry) {
+                console.warn('CSRF token yenilendi, sorgu otomatik olarak tekrar ediliyor...');
+                searchBarcode(barcode, true);
+                return;
+            }
+
             if (res.status === 'success') {
                 renderOrderDetails(res.data);
                 showScreen('detail');

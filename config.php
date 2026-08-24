@@ -9,11 +9,13 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
-// Otomatik HTTPS Yönlendirmesi (Yerel adresler hariç)
+// Otomatik HTTPS Yönlendirmesi (Yerel adresler ve CLI hariç)
 $host = $_SERVER['HTTP_HOST'] ?? '';
-$isLocal = (strpos($host, 'localhost') !== false || strpos($host, '127.0.0.1') !== false || preg_match('/^192\.168\./', $host));
+$uri = $_SERVER['REQUEST_URI'] ?? '';
+$isCli = (php_sapi_name() === 'cli');
+$isLocal = (empty($host) || $isCli || strpos($host, 'localhost') !== false || strpos($host, '127.0.0.1') !== false || preg_match('/^192\.168\./', $host));
 if (!$isLocal && (empty($_SERVER['HTTPS']) || $_SERVER['HTTPS'] === 'off')) {
-    $redirect_url = 'https://' . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
+    $redirect_url = 'https://' . $host . $uri;
     header('HTTP/1.1 301 Moved Permanently');
     header('Location: ' . $redirect_url);
     exit;

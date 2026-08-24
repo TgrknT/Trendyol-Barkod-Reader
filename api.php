@@ -22,7 +22,9 @@ if (!defined('BYPASS_API_EXECUTION')) {
         http_response_code(403);
         echo json_encode([
             'status' => 'error',
-            'message' => 'Geçersiz veya eksik CSRF token!'
+            'code' => 'CSRF_ERROR',
+            'message' => 'Geçersiz veya süresi dolmuş CSRF token! Lütfen tekrar deneyin.',
+            'csrf_token' => generateCsrfToken()
         ], JSON_UNESCAPED_UNICODE);
         exit;
     }
@@ -34,7 +36,8 @@ if (!defined('BYPASS_API_EXECUTION')) {
         echo json_encode([
             'status' => 'success',
             'environment' => $env,
-            'message' => $env === 'mock' ? 'Simülasyon Modu Aktif' : 'Trendyol Canlı API Modu Aktif'
+            'message' => $env === 'mock' ? 'Simülasyon Modu Aktif' : 'Trendyol Canlı API Modu Aktif',
+            'csrf_token' => generateCsrfToken()
         ], JSON_UNESCAPED_UNICODE);
         exit;
     }
@@ -45,7 +48,8 @@ if (!defined('BYPASS_API_EXECUTION')) {
             http_response_code(400);
             echo json_encode([
                 'status' => 'error',
-                'message' => 'Lütfen geçerli bir barkod girin veya okutun.'
+                'message' => 'Lütfen geçerli bir barkod girin veya okutun.',
+                'csrf_token' => generateCsrfToken()
             ], JSON_UNESCAPED_UNICODE);
             exit;
         }
@@ -55,13 +59,15 @@ if (!defined('BYPASS_API_EXECUTION')) {
             if ($order) {
                 echo json_encode([
                     'status' => 'success',
-                    'data' => $order
+                    'data' => $order,
+                    'csrf_token' => generateCsrfToken()
                 ], JSON_UNESCAPED_UNICODE);
             } else {
                 echo json_encode([
                     'status' => 'not_found',
                     'message' => 'Bu barkoda ait sipariş bulunamadı.',
-                    'debug' => $GLOBALS['api_debug_log'] ?? []
+                    'debug' => $GLOBALS['api_debug_log'] ?? [],
+                    'csrf_token' => generateCsrfToken()
                 ], JSON_UNESCAPED_UNICODE);
             }
         } catch (Exception $e) {
@@ -69,7 +75,8 @@ if (!defined('BYPASS_API_EXECUTION')) {
             echo json_encode([
                 'status' => 'error',
                 'message' => 'Trendyol API Hatası: ' . $e->getMessage(),
-                'debug' => $GLOBALS['api_debug_log'] ?? []
+                'debug' => $GLOBALS['api_debug_log'] ?? [],
+                'csrf_token' => generateCsrfToken()
             ], JSON_UNESCAPED_UNICODE);
         }
         exit;
@@ -79,7 +86,8 @@ if (!defined('BYPASS_API_EXECUTION')) {
     http_response_code(400);
     echo json_encode([
         'status' => 'error',
-        'message' => 'Geçersiz işlem.'
+        'message' => 'Geçersiz işlem.',
+        'csrf_token' => generateCsrfToken()
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }
@@ -103,51 +111,89 @@ function lookupOrder($barcode) {
         throw new Exception("Trendyol API kimlik bilgileri eksik (.env dosyasını kontrol edin).");
     }
 
-    // 1. Barkod sayısal ise (Package ID olma olasılığı yüksek), doğrudan o package ID'yi sorgula
-    $isPackageId = ctype_digit($barcode) && strlen($barcode) >= 6 && strlen($barcode) <= 12;
-    if ($isPackageId) {
-        $cachedPackage = getCachedPackage($barcode, $cacheDuration);
-        if ($cachedPackage !== null) {
-            return $cachedPackage;
-        }
+    $barcode = trim($barcode);
 
-        $package = fetchPackageFromApiById($supplierId, $apiKey, $apiSecret, $barcode, $env);
+    // 1. Önce tekil paket önbelleğine bak
+    $cachedPackage = getCachedPackage($barcode, $cacheDuration);
+    if ($cachedPackage !== null) {
+        return $cachedPackage;
+    }
+
+    // 2. Doğrudan API sorgulamaları (Doğrudan nokta atışı sorgular)
+    // a) Paket ID ile sorgula (shipmentPackageIds)
+    if (ctype_digit($barcode) && strlen($barcode) >= 6 && strlen($barcode) <= 12) {
+        try {
+            $package = fetchPackageFromApiById($supplierId, $apiKey, $apiSecret, $barcode, $env);
+            if ($package) {
+                savePackageToCache($barcode, $package);
+                return $package;
+            }
+        } catch (Exception $e) {
+            // İlerle, diğer yöntemleri dene
+        }
+    }
+
+    // b) Kargo Takip Numarası ile sorgula (cargoTrackingNumber)
+    try {
+        $package = fetchPackageFromApiByCargoTrackingNumber($supplierId, $apiKey, $apiSecret, $barcode, $env);
         if ($package) {
             savePackageToCache($barcode, $package);
             return $package;
         }
+    } catch (Exception $e) {
+        // İlerle, diğer yöntemleri dene
     }
 
-    // 2. Takip numarası ya da diğer bilgiler için aktif siparişler listesinde ara (Stream)
+    // c) Sipariş Numarası ile sorgula (orderNumber)
+    if (ctype_digit($barcode)) {
+        try {
+            $package = fetchPackageFromApiByOrderNumber($supplierId, $apiKey, $apiSecret, $barcode, $env);
+            if ($package) {
+                savePackageToCache($barcode, $package);
+                return $package;
+            }
+        } catch (Exception $e) {
+            // İlerle
+        }
+
+        // Eğer yukarıdaki 6-12 karakter uzunluk kontrolünü geçmediyse Paket ID olarak tekrar dene
+        try {
+            $package = fetchPackageFromApiById($supplierId, $apiKey, $apiSecret, $barcode, $env);
+            if ($package) {
+                savePackageToCache($barcode, $package);
+                return $package;
+            }
+        } catch (Exception $e) {
+            // İlerle
+        }
+    }
+
+    // 3. Bulunamadıysa aktif siparişler listesinde ara (Stream API - Son 14 Gün)
     $activePackages = getActivePackagesCache($supplierId, $apiKey, $apiSecret, $cacheDuration, $env);
     
-    // Aktif paketler içinde eşleşen barkod veya package ID ara
+    // Aktif paketler içinde eşleşen kargo takip no, paket ID, sipariş no veya ürün barkodu ara
     foreach ($activePackages as $pkg) {
         if (
             (isset($pkg['cargoTrackingNumber']) && (string)$pkg['cargoTrackingNumber'] === (string)$barcode) ||
             (isset($pkg['id']) && (string)$pkg['id'] === (string)$barcode) ||
             (isset($pkg['orderNumber']) && (string)$pkg['orderNumber'] === (string)$barcode)
         ) {
-            return formatPackageResponse($pkg);
+            $formatted = formatPackageResponse($pkg);
+            savePackageToCache($barcode, $formatted);
+            return $formatted;
         }
-    }
 
-    // 3. Bulunamadıysa ve barkod sayısal ise (Sipariş Numarası veya Paket ID olma olasılığı yüksek),
-    // doğrudan API'den sorgulamayı dene (Stream cache'e henüz girmemiş veya çok geride kalmış olabilir).
-    if (ctype_digit($barcode)) {
-        // İlk olarak orderNumber olarak sorgula
-        $package = fetchPackageFromApiByOrderNumber($supplierId, $apiKey, $apiSecret, $barcode, $env);
-        if ($package) {
-            savePackageToCache($barcode, $package);
-            return $package;
-        }
-        
-        // Eğer yukarıdaki isPackageId uzunluk kontrolünü geçmediyse şimdi Package ID olarak sorgula
-        if (!$isPackageId) {
-            $package = fetchPackageFromApiById($supplierId, $apiKey, $apiSecret, $barcode, $env);
-            if ($package) {
-                savePackageToCache($barcode, $package);
-                return $package;
+        // Ürün kalemlerinin barkodlarını veya SKU'larını da kontrol et
+        if (isset($pkg['lines']) && is_array($pkg['lines'])) {
+            foreach ($pkg['lines'] as $line) {
+                if (
+                    (isset($line['barcode']) && (string)$line['barcode'] === (string)$barcode) ||
+                    (isset($line['merchantSku']) && (string)$line['merchantSku'] === (string)$barcode)
+                ) {
+                    $formatted = formatPackageResponse($pkg);
+                    savePackageToCache($barcode, $formatted);
+                    return $formatted;
+                }
             }
         }
     }
@@ -156,23 +202,100 @@ function lookupOrder($barcode) {
 }
 
 /**
- * Tekil paket önbellek okuma
+ * Tekil paket önbellek okuma (Tek merkezleştirilmiş JSON dosyası)
  */
 function getCachedPackage($packageId, $ttl) {
-    $cacheFile = __DIR__ . "/cache/package_{$packageId}.json";
-    if (file_exists($cacheFile) && (time() - filemtime($cacheFile)) < $ttl) {
-        $content = file_get_contents($cacheFile);
-        return json_decode($content, true);
+    $cacheFile = __DIR__ . '/cache/packages_cache.json';
+    if (!file_exists($cacheFile)) {
+        return null;
     }
+    
+    $content = @file_get_contents($cacheFile);
+    if (!$content) return null;
+    
+    $cache = json_decode($content, true);
+    if (!is_array($cache) || !isset($cache[$packageId])) {
+        return null;
+    }
+    
+    $item = $cache[$packageId];
+    if (!isset($item['timestamp']) || (time() - $item['timestamp']) > $ttl) {
+        return null;
+    }
+    
+    $pkg = $item['data'] ?? null;
+    if (is_array($pkg)) {
+        // Önbellekteki paketin aranan barkod ile tam eşleştiğini doğrula
+        if (
+            (isset($pkg['packageId']) && (string)$pkg['packageId'] === (string)$packageId) ||
+            (isset($pkg['cargoTrackingNumber']) && (string)$pkg['cargoTrackingNumber'] === (string)$packageId) ||
+            (isset($pkg['orderNumber']) && (string)$pkg['orderNumber'] === (string)$packageId)
+        ) {
+            return $pkg;
+        }
+
+        if (isset($pkg['lines']) && is_array($pkg['lines'])) {
+            foreach ($pkg['lines'] as $line) {
+                if (
+                    (isset($line['barcode']) && (string)$line['barcode'] === (string)$packageId) ||
+                    (isset($line['sku']) && (string)$line['sku'] === (string)$packageId)
+                ) {
+                    return $pkg;
+                }
+            }
+        }
+    }
+    
     return null;
 }
 
 /**
- * Tekil paket önbellek yazma
+ * Tekil paket önbellek yazma (Tek merkezleştirilmiş dosyada saklar, maks 30 kayıt)
  */
 function savePackageToCache($packageId, $data) {
-    $cacheFile = __DIR__ . "/cache/package_{$packageId}.json";
-    file_put_contents($cacheFile, json_encode($data, JSON_UNESCAPED_UNICODE));
+    $cacheDir = __DIR__ . '/cache';
+    if (!is_dir($cacheDir)) {
+        mkdir($cacheDir, 0777, true);
+    }
+    
+    // Eski tekil package_*.json dosyalarını temizle (Disk alanını koru)
+    $legacyFiles = glob($cacheDir . '/package_*.json');
+    if (!empty($legacyFiles)) {
+        foreach ($legacyFiles as $f) {
+            @unlink($f);
+        }
+    }
+    
+    $cacheFile = $cacheDir . '/packages_cache.json';
+    $cache = [];
+    if (file_exists($cacheFile)) {
+        $content = @file_get_contents($cacheFile);
+        $cache = json_decode($content, true);
+        if (!is_array($cache)) $cache = [];
+    }
+    
+    $now = time();
+    $ttl = (int)env('CACHE_DURATION', 45);
+    
+    // Süresi dolmuş önbellek kayıtlarını otomatik temizle (Garbage Collection)
+    foreach ($cache as $key => $item) {
+        if (!isset($item['timestamp']) || ($now - $item['timestamp']) > $ttl) {
+            unset($cache[$key]);
+        }
+    }
+    
+    // Yeni veriyi ekle
+    $cache[$packageId] = [
+        'timestamp' => $now,
+        'data' => $data
+    ];
+    
+    // Maksimum 30 kayıt sakla (Eskileri siler, disk kullanımını minimumda tutar)
+    if (count($cache) > 30) {
+        $cache = array_slice($cache, -30, 30, true);
+    }
+    
+    file_put_contents($cacheFile, json_encode($cache, JSON_UNESCAPED_UNICODE));
 }
 
 /**
@@ -190,12 +313,27 @@ function getActivePackagesCache($supplierId, $apiKey, $apiSecret, $ttl, $env) {
     }
 
     // API'den yeni aktif paketleri çek (Stream API kullanarak)
-    $packages = fetchActivePackagesFromApi($supplierId, $apiKey, $apiSecret, $env);
-    
-    // Sonuçları önbelleğe kaydet
-    file_put_contents($cacheFile, json_encode($packages, JSON_UNESCAPED_UNICODE));
-    
-    return $packages;
+    try {
+        $packages = fetchActivePackagesFromApi($supplierId, $apiKey, $apiSecret, $env);
+        
+        // Sonuçları önbelleğe kaydet
+        if (!is_dir(__DIR__ . '/cache')) {
+            mkdir(__DIR__ . '/cache', 0777, true);
+        }
+        file_put_contents($cacheFile, json_encode($packages, JSON_UNESCAPED_UNICODE));
+        
+        return $packages;
+    } catch (Exception $e) {
+        // Stream API hata verirse önbellekte kayıtlı veri varsa onu kullan
+        if (file_exists($cacheFile)) {
+            $content = file_get_contents($cacheFile);
+            $data = json_decode($content, true);
+            if (is_array($data)) {
+                return $data;
+            }
+        }
+        return [];
+    }
 }
 
 /**
@@ -213,9 +351,13 @@ function fetchActivePackagesFromApi($supplierId, $apiKey, $apiSecret, $env) {
     $maxPages = 5; // Maksimum 1000 sipariş çekilir (aşırı yüklenmeyi engellemek için)
     $pageCount = 0;
 
+    // Son 14 günü milisaniye (Unix timestamp ms) olarak hesapla
+    $fourteenDaysAgoMs = (time() - (14 * 86400)) * 1000;
+
     do {
         $params = [
             'packageItemStatuses' => 'Created,Picking,Invoiced,Awaiting,Shipped,Cancelled,Delivered,UnDelivered,Returned,AtCollectionPoint,UnSupplied',
+            'lastModifiedStartDate' => $fourteenDaysAgoMs,
             'size' => 200
         ];
         
@@ -262,8 +404,12 @@ function fetchPackageFromApiById($supplierId, $apiKey, $apiSecret, $packageId, $
     }
 
     $data = json_decode($response, true);
-    if (isset($data['content']) && !empty($data['content'])) {
-        return formatPackageResponse($data['content'][0]);
+    if (isset($data['content']) && is_array($data['content'])) {
+        foreach ($data['content'] as $pkg) {
+            if (isset($pkg['id']) && (string)$pkg['id'] === (string)$packageId) {
+                return formatPackageResponse($pkg);
+            }
+        }
     }
     return null;
 }
@@ -284,8 +430,38 @@ function fetchPackageFromApiByOrderNumber($supplierId, $apiKey, $apiSecret, $ord
     }
 
     $data = json_decode($response, true);
-    if (isset($data['content']) && !empty($data['content'])) {
-        return formatPackageResponse($data['content'][0]);
+    if (isset($data['content']) && is_array($data['content'])) {
+        foreach ($data['content'] as $pkg) {
+            if (isset($pkg['orderNumber']) && (string)$pkg['orderNumber'] === (string)$orderNumber) {
+                return formatPackageResponse($pkg);
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * Belirli bir Kargo Takip Numarası ile canlı API sorgulaması yapar (cargoTrackingNumber)
+ */
+function fetchPackageFromApiByCargoTrackingNumber($supplierId, $apiKey, $apiSecret, $trackingNumber, $env) {
+    $baseUrl = $env === 'prod' 
+        ? 'https://apigw.trendyol.com/integration' 
+        : 'https://stageapigw.trendyol.com/integration';
+    
+    $url = "{$baseUrl}/order/sellers/{$supplierId}/orders?cargoTrackingNumber={$trackingNumber}";
+    $response = makeCurlRequest($url, $apiKey, $apiSecret, $supplierId);
+    
+    if (!$response) {
+        return null;
+    }
+
+    $data = json_decode($response, true);
+    if (isset($data['content']) && is_array($data['content'])) {
+        foreach ($data['content'] as $pkg) {
+            if (isset($pkg['cargoTrackingNumber']) && (string)$pkg['cargoTrackingNumber'] === (string)$trackingNumber) {
+                return formatPackageResponse($pkg);
+            }
+        }
     }
     return null;
 }
@@ -333,10 +509,13 @@ function makeCurlRequest($url, $apiKey, $apiSecret, $supplierId) {
     }
     $logMsg .= "--------------------------------------------------\n";
     
-    if (!is_dir(__DIR__ . '/cache')) {
-        mkdir(__DIR__ . '/cache', 0777, true);
+    $logFile = __DIR__ . "/cache/api_debug.log";
+    if (file_exists($logFile) && filesize($logFile) > 307200) { // 300 KB üzeri ise eski logları kırp
+        $existing = file_get_contents($logFile);
+        $truncated = substr($existing, -51200); // Son 50 KB sakla
+        file_put_contents($logFile, "[... ESKİ LOGLAR OTOMATİK TEMİZLENDİ ...]\n" . $truncated);
     }
-    file_put_contents(__DIR__ . "/cache/api_debug.log", $logMsg, FILE_APPEND);
+    file_put_contents($logFile, $logMsg, FILE_APPEND);
 
     if ($curlError) {
         throw new Exception("cURL Hatası: " . $curlError);
@@ -344,7 +523,7 @@ function makeCurlRequest($url, $apiKey, $apiSecret, $supplierId) {
     
     if ($httpCode !== 200) {
         $errorMsg = json_decode($response, true);
-        $message = $errorMsg['message'] ?? $errorMsg['errorMessage'] ?? "HTTP Hata Kodu: {$httpCode}";
+        $message = $errorMsg['message'] ?? $errorMsg['errorMessage'] ?? $errorMsg['exception'] ?? "HTTP Hata Kodu: {$httpCode}";
         throw new Exception($message);
     }
     
@@ -560,11 +739,22 @@ function lookupMockOrder($barcode) {
     // Mock verileri içinde ara
     foreach ($mockPackages as $pkg) {
         if (
-            $pkg['cargoTrackingNumber'] === $barcode ||
-            (string)$pkg['id'] === $barcode ||
-            $pkg['orderNumber'] === $barcode
+            (isset($pkg['cargoTrackingNumber']) && (string)$pkg['cargoTrackingNumber'] === (string)$barcode) ||
+            (isset($pkg['id']) && (string)$pkg['id'] === (string)$barcode) ||
+            (isset($pkg['orderNumber']) && (string)$pkg['orderNumber'] === (string)$barcode)
         ) {
             return formatPackageResponse($pkg);
+        }
+
+        if (isset($pkg['lines']) && is_array($pkg['lines'])) {
+            foreach ($pkg['lines'] as $line) {
+                if (
+                    (isset($line['barcode']) && (string)$line['barcode'] === (string)$barcode) ||
+                    (isset($line['merchantSku']) && (string)$line['merchantSku'] === (string)$barcode)
+                ) {
+                    return formatPackageResponse($pkg);
+                }
+            }
         }
     }
 
